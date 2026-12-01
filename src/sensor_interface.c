@@ -24,6 +24,7 @@ static const EncoderWheelConfig wheels[2] = {
 #define TOF_SCL_PIN 5
 #define TOF_XSHUT_PIN 14   // Proton PCB: J3 pin 6 (SHDN), must be high
 static bool tof_ready;
+static void tof_id_test(int n);
 
 // static bool tof_write_register(uint8_t reg, uint8_t value) {
 //     uint8_t data[2] = {reg, value};
@@ -185,6 +186,35 @@ void sensors_init(void) {
                       ENCODER_I2C_BAUDRATE, ENCODER_TRANSFER_TIMEOUT_US);
     tof_ready = tof_init();
     printf("ToF initialization: %s\n", tof_ready ? "OK" : "FAILED");
+    tof_id_test(100);
+}
+
+// TIDR 10-4: read the ToF ID register (0xC0, expect 0xEE) n times and report the success rate.
+static void tof_id_test(int n) {
+    int ok = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t reg = 0xC0, id = 0;
+        if (i2c_write_timeout_us(TOF_I2C_BUS, TOF_ADDRESS, &reg, 1, true, 5000) == 1 &&
+            i2c_read_timeout_us(TOF_I2C_BUS, TOF_ADDRESS, &id, 1, false, 5000) == 1 &&
+            id == 0xEE) {
+            ok++;
+        }
+        sleep_ms(2);
+    }
+    printf("[TOF-ID] %d/%d reads returned ID 0xEE (%d%%) -> %s (TIDR 10-4 needs >= 80%%)\n",
+           ok, n, ok * 100 / n, (ok * 100 >= 80 * n) ? "PASS" : "FAIL");
+}
+
+int sensors_tof_read_mm(void) {
+    if (!tof_ready) {
+        return -1;
+    }
+    return tofReadDistance();
+}
+
+bool sensors_tof_reinit(void) {
+    tof_ready = tof_init();
+    return tof_ready;
 }
 
 // Read all totals, timestamp reception, then calculate the selected wheel deltas.

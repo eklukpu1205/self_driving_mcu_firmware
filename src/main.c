@@ -5,6 +5,8 @@
 #include "hardware/clocks.h"
 #include "hardware/ticks.h"
 #include "hardware/resets.h"
+#include "hardware/adc.h"
+#include "hardware/gpio.h"
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,8 +30,45 @@ static uint32_t spi_bad_packets = 0;
 static uint8_t spi_raw_hist[10];      // last 10 raw bytes received (debug)
 static uint32_t spi_raw_idx = 0;
 
+// "t=12.345" style timestamps (seconds since boot) for the TIDR logs
+static void fmt_t(char *buf, uint64_t us) {
+    uint64_t ms = us / 1000u;
+    sprintf(buf, "%lu.%03lu", (unsigned long)(ms / 1000u), (unsigned long)(ms % 1000u));
+}
+
 // Flag set by the 50 Hz hardware timer interrupt
 static volatile bool tick_50hz = false;
+
+// ---------------- Heartbeat LED (TIDR 9-2) ----------------
+#define HEARTBEAT_PIN 22          // UD1 via R11
+#define HEARTBEAT_TOGGLE_TICKS 25 // 50 Hz loop / 25 = 2 toggles/s = 1 Hz blink
+
+// ---------------- Battery voltage (VBAT_SENSE) ----------------
+// VBAT_P -> R17 100k -> GPIO40 (ADC0 on RP2350B) -> R18 22k -> GND
+#define VBAT_ADC_PIN     40
+#define VBAT_ADC_INPUT   0
+#define VBAT_DIVIDER     ((100.0f + 22.0f) / 22.0f)
+#define VBAT_D2_DROP_V   0.30f    // VBAT_P is measured after diode D2
+#define ADC_VREF_V       3.3f
+#define VBAT_LOW_V       10.5f    // 3S LiPo: 3.5 V/cell
+
+static void battery_adc_init(void) {
+    // Running on ROSC (no crystal): give the ADC a clock before adc_init().
+    // clk_adc from ROSC (~45.5 MHz, under the 48 MHz max). Accuracy comes
+    // from the 3.3 V reference, not from the clock.
+    clock_configure_undivided(clk_adc, 0, CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_ROSC_CLKSRC_PH, 45530000);
+    adc_init();
+    adc_gpio_init(VBAT_ADC_PIN);
+    adc_select_input(VBAT_ADC_INPUT);
+}
+
+// Average 16 samples; returns battery volts at the input connector.
+static float battery_read_volts(void) {
+    uint32_t sum = 0;
+    for (int i = 0; i < 16; i++) sum += adc_read();
+    float v_pin = ((float)sum / 16.0f) * ADC_VREF_V / 4096.0f;
+    return v_pin * VBAT_DIVIDER + VBAT_D2_DROP_V;
+}
 
 // Query the motor type from the Hiwonder motor board on i2c1 (addr 0x34, reg 0x14)
 static int query_motor_type(uint8_t *type_out) {
@@ -76,9 +115,20 @@ int main(void) {
     stdio_init_all();
     // Allow brief time for USB serial/clocks to stabilize
     sleep_ms(250);
+    printf("\n[BOOT] Proton control firmware started (clk_sys = ROSC ~45.5 MHz), heartbeat LED on GPIO22\n");
 
     // Initialize actuators (PWM servo and motor I2C driver) to safe neutral/halt state
     actuator_hal_init();
+
+    // Heartbeat LED + battery ADC
+    gpio_init(HEARTBEAT_PIN);
+    gpio_set_dir(HEARTBEAT_PIN, GPIO_OUT);
+    gpio_put(HEARTBEAT_PIN, 1);
+    battery_adc_init();
+    {
+        int mv = (int)(battery_read_volts() * 1000.0f);   // integer print (nano printf may lack %f)
+        printf("[Main]: Battery at boot: %d.%02d V\n", mv / 1000, (mv % 1000) / 10);
+    }
 
     // Query and verify motor type at startup from i2c1 (HI_WONDER_I2C_ADDR)
     uint8_t startup_motor_type = 0xFF;
@@ -143,6 +193,14 @@ int main(void) {
                 SpiCommand cmd;
                 if (spi_command_decode(frame, &cmd)) {
                     ++spi_valid_packets;
+                    if (cmd.emergency_brake && !latest_cmd.emergency_brake) {
+                        // TIDR 7-3: act right away, do not wait for the next 50 Hz tick
+                        actuator_hal_set_throttle_effort(0);
+                        actuator_hal_set_steering_pulse_us(PULSE_NEUTRAL_US);
+                        char tb[20];
+                        fmt_t(tb, time_us_64());
+                        printf("[BRAKE] t=%s e-stop received (seq=%u) -> motors stopped\n", tb, cmd.sequence);
+                    }
                     latest_cmd = cmd;
                     have_command = true;
                     last_valid_us = time_us_64();
@@ -181,51 +239,98 @@ int main(void) {
             command_timeout = true;
             have_command = false; 
             actuator_hal_emergency_halt();
+            char tt[20];
+            fmt_t(tt, now);
+            printf("[SPI] t=%s TIMEOUT: no valid command for %lu ms -> motors stopped\n",
+                   tt, (unsigned long)((now - last_valid_us) / 1000u));
         }
 
         // 50 Hz MCU control scheduler triggered precisely by the timer interrupt
         if (tick_50hz) {
             tick_50hz = false;
 
-            // Check radar / safety constraints (evaluates ToF distance internally)
+            // Heartbeat: time-based so the blink stays 1 Hz even if a ToF read slows the loop
+            static uint64_t hb_next_us = 0;
+            if (time_us_64() >= hb_next_us) {
+                hb_next_us = time_us_64() + 500000u;   // toggle every 0.5 s -> 1 Hz blink
+                gpio_xor_mask(1u << HEARTBEAT_PIN);
+            }
+
+            // Safety: ToF obstacle / 1 s hold / ToF fault (prints its own [OBST] / [TOF] events)
             bool system_safe = !safety_check();
 
-            // Execute movement commands if system is safe and valid unexpired data is present
+            // Apply the command (TIDR 1-2: motors over I2C, TIDR 1-3: steering PWM)
+            static int applied_effort = 0;
+            static int applied_steer_us = PULSE_NEUTRAL_US;
+            static bool motor_i2c_ok = true;
+            const char *state;
             if (system_safe && have_command && !latest_cmd.emergency_brake && !command_timeout) {
-                float target_speed = (float)latest_cmd.target_motor_effort;
-                float target_steering = (float)latest_cmd.target_steering_pulse_us;
-                actuator_hal_set_throttle_effort(target_speed);
-                actuator_hal_set_steering_pulse_us((uint16_t)target_steering);
+                applied_effort = latest_cmd.target_motor_effort;
+                applied_steer_us = latest_cmd.target_steering_pulse_us;
+                motor_i2c_ok = actuator_hal_set_throttle_effort((float)applied_effort);
+                actuator_hal_set_steering_pulse_us((uint16_t)applied_steer_us);
+                state = "DRIVE";
             } else {
-                actuator_hal_emergency_halt(); 
+                applied_effort = 0;
+                applied_steer_us = PULSE_NEUTRAL_US;
+                motor_i2c_ok = actuator_hal_set_throttle_effort(0);
+                actuator_hal_set_steering_pulse_us(PULSE_NEUTRAL_US);
+                if (!system_safe) {
+                    state = safety_tof_fault() ? "STOP_TOF_FAULT" : "STOP_OBSTACLE";
+                } else if (!have_command || command_timeout) {
+                    state = "STOP_NO_COMMAND";
+                } else {
+                    state = "STOP_E_BRAKE";
+                }
+            }
+            static const char *prev_state = "";
+            if (strcmp(state, prev_state) != 0) {
+                char ts[20];
+                fmt_t(ts, time_us_64());
+                printf("[STATE] t=%s %s\n", ts, state);
+                prev_state = state;
             }
 
             // Read board-processed encoder telemetry updates
             sensors_update(&wheel_feedback);
 
-            // Query motor type periodically during execution (every 50 ticks = 1 Hz)
-            static uint32_t motor_type_query_count = 0;
-            if (motor_type_query_count % 50 == 49) {
-                printf("[SPI] rx_bytes=%lu valid=%lu bad=%lu hw_ovr=%lu ring_ovr=%lu | seq=%u effort=%d steer=%d brake=%u%s\n",
-                       (unsigned long)comms_spi_rx_byte_count(),
-                       (unsigned long)spi_valid_packets, (unsigned long)spi_bad_packets,
-                       (unsigned long)comms_spi_hw_overrun_count(),
-                       (unsigned long)comms_spi_ring_overrun_count(),
-                       latest_cmd.sequence, latest_cmd.target_motor_effort,
-                       latest_cmd.target_steering_pulse_us, latest_cmd.emergency_brake,
-                       command_timeout ? "  (TIMEOUT: no valid packet in 250 ms)" : "");
-                printf("[SPI] last raw bytes:");
-                for (unsigned k = 0; k < 10u; ++k)
-                    printf(" %02X", spi_raw_hist[(spi_raw_idx + k) % 10u]);
-                printf("\n");
-            }
-            if (++motor_type_query_count % 50 == 0) {
-                uint8_t exec_motor_type = 0xFF;
-                if (query_motor_type(&exec_motor_type) == 0) {
-                    printf("[Main]: Motor type during execution: %u\n", exec_motor_type);
-                } else {
-                    printf("[Main]: Failed to read motor type during execution\n");
-                }
+            // ---- 1 Hz [STAT] line: evidence for the TIDRs ----
+            static uint64_t stat_last_us = 0;
+            uint64_t stat_now = time_us_64();
+            if (stat_now - stat_last_us >= 1000000u) {
+                static uint32_t prev_valid = 0;
+                uint32_t elapsed_ms = (uint32_t)((stat_now - stat_last_us) / 1000u);
+                stat_last_us = stat_now;
+                // valid commands per second over the last interval (TIDR 1-1 / 2-1)
+                uint32_t cmd_rate = elapsed_ms ? (uint32_t)(((uint64_t)(spi_valid_packets - prev_valid) * 1000u) / elapsed_ms) : 0;
+                prev_valid = spi_valid_packets;
+
+                uint8_t motor_type = 0xFF;
+                bool motor_reply = (query_motor_type(&motor_type) == 0); // TIDR 1-2
+
+                int tof_mm; uint32_t tof_rate; bool tof_fault; bool obst;
+                safety_get_status(&tof_mm, &tof_rate, &tof_fault, &obst);   // TIDR 3-1 / 3-2
+
+                float vbat = battery_read_volts();                           // TIDR 10-3
+                int vbat_mv = (int)(vbat * 1000.0f);
+
+                char ts[20];
+                fmt_t(ts, time_us_64());
+                printf("[STAT] t=%s | cmd=%luHz valid=%lu bad=%lu seq=%u eff=%d steer=%dus brake=%u",
+                       ts, (unsigned long)cmd_rate, (unsigned long)spi_valid_packets,
+                       (unsigned long)spi_bad_packets, latest_cmd.sequence,
+                       latest_cmd.target_motor_effort, latest_cmd.target_steering_pulse_us,
+                       latest_cmd.emergency_brake);
+                printf(" | motor_i2c=%s type=%d eff_out=%d | servo=%dus",
+                       (motor_reply && motor_i2c_ok) ? "OK" : "FAIL", motor_reply ? motor_type : -1,
+                       applied_effort, applied_steer_us);
+                if (tof_fault)                 printf(" | tof=FAULT");
+                else if (tof_mm == 65535)      printf(" | tof=far");
+                else if (tof_mm < 0)           printf(" | tof=--");
+                else                           printf(" | tof=%dmm", tof_mm);
+                printf(" @%luHz | batt=%d.%02dV%s | %s\n", (unsigned long)tof_rate,
+                       vbat_mv / 1000, (vbat_mv % 1000) / 10,
+                       vbat < VBAT_LOW_V ? " LOW" : "", state);
             }
         }
 
