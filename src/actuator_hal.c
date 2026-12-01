@@ -1,4 +1,5 @@
 #include "actuator_hal.h"
+#include "i2c_recover.h"
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
@@ -7,9 +8,9 @@
 #include <math.h>
 
 // Pin Definitions
-#define PIN_SERVO_PWM 16   // Proton PCB: J7 (PWM_STEER)
+#define PIN_SERVO_PWM 16   // J7
 
-#define MOTOR_I2C_SDA_PIN 6   // Proton PCB: I2C1 -> J5
+#define MOTOR_I2C_SDA_PIN 6   // i2c1, J5
 #define MOTOR_I2C_SCL_PIN 7
 #define MOTOR_PWM_ADDR 0x1F
 
@@ -126,8 +127,7 @@ bool actuator_hal_set_throttle_effort(float throttle_percent) {
 
   int8_t pwm_val = (int8_t)throttle_percent;
 
-  // Proton car: positive effort = forward. Signs flipped from the bench setup
-  // (car drove backwards). If only one wheel spins the wrong way, flip only that one.
+  // signs flipped, car was going backwards
   uint8_t motor_data[5] = {MOTOR_PWM_ADDR, (uint8_t)(pwm_val), 0,
                            (uint8_t)(-pwm_val), 0};
 
@@ -154,4 +154,8 @@ void i2c_comm_setup(void) {
 
   gpio_pull_up(MOTOR_I2C_SCL_PIN);
   gpio_pull_up(MOTOR_I2C_SDA_PIN);
+}
+
+void actuator_hal_i2c_recover(void) {
+  i2c_bus_recover(i2c1, MOTOR_I2C_SDA_PIN, MOTOR_I2C_SCL_PIN, 100000);
 }

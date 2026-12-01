@@ -25,5 +25,7 @@ void set_raw_pulse(int pin, uint16_t pulse_width_us);
 void actuator_hal_set_steering_pulse_us(uint16_t pulse_us); 
 bool actuator_hal_set_throttle_effort(float throttle_percent);
 void actuator_hal_emergency_halt(void);
+// recover motor i2c bus
+void actuator_hal_i2c_recover(void);
 
 #endif

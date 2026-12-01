@@ -7,6 +7,7 @@
 #include "hardware/gpio.h"
 #include <stdio.h>
 #include "tof.h"
+#include "i2c_recover.h"
 
 static EncoderState encoder_state;
 static bool encoder_ready;
@@ -19,10 +20,10 @@ static const EncoderWheelConfig wheels[2] = {
 };
 
 #define TOF_ADDRESS 0x29
-#define TOF_I2C_BUS i2c0   // Proton PCB: I2C0 -> J3
+#define TOF_I2C_BUS i2c0   // J3
 #define TOF_SDA_PIN 4
 #define TOF_SCL_PIN 5
-#define TOF_XSHUT_PIN 14   // Proton PCB: J3 pin 6 (SHDN), must be high
+#define TOF_XSHUT_PIN 14   // shdn, has to be high
 static bool tof_ready;
 static void tof_id_test(int n);
 
@@ -158,7 +159,7 @@ static void tof_id_test(int n);
 // }
 
 static bool tof_init(void) {
-    // Take the ToF out of shutdown (XSHUT/SHDN high)
+    // xshut high so the tof is on
     gpio_init(TOF_XSHUT_PIN);
     gpio_set_dir(TOF_XSHUT_PIN, GPIO_OUT);
     gpio_put(TOF_XSHUT_PIN, 1);
@@ -189,7 +190,7 @@ void sensors_init(void) {
     tof_id_test(100);
 }
 
-// TIDR 10-4: read the ToF ID register (0xC0, expect 0xEE) n times and report the success rate.
+// read tof id (0xC0 should be 0xEE) n times, for 10-4
 static void tof_id_test(int n) {
     int ok = 0;
     for (int i = 0; i < n; i++) {
@@ -213,7 +214,12 @@ int sensors_tof_read_mm(void) {
 }
 
 bool sensors_tof_reinit(void) {
+    // reset tof with xshut, free the bus and init again
+    gpio_put(TOF_XSHUT_PIN, 0);
+    sleep_ms(20);
+    i2c_bus_recover(TOF_I2C_BUS, TOF_SDA_PIN, TOF_SCL_PIN, 100000);
     tof_ready = tof_init();
+    printf("[TOF] re-init after XSHUT reset + bus recovery: %s\n", tof_ready ? "OK" : "FAILED");
     return tof_ready;
 }
 

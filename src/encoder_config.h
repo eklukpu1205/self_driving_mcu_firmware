@@ -1,8 +1,8 @@
 #pragma once
 
-// Proton PCB wiring: SDA=GPIO6, SCL=GPIO7 (I2C1, J5), board address=0x34.
+// SDA=GPIO6, SCL=GPIO7 (i2c1, J5), address 0x34
 #define ENCODER_ENABLED 1
-#define ENCODER_I2C_BUS i2c1   // Proton PCB: I2C1 -> J5
+#define ENCODER_I2C_BUS i2c1
 #define ENCODER_SDA_PIN 6u
 #define ENCODER_SCL_PIN 7u
 // Initial host-side choices, not claimed board specifications.

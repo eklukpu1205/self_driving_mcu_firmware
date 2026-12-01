@@ -24,13 +24,13 @@
 #define LOOP_PERIOD_US 20000 // 50 Hz
 #define COMMAND_TIMEOUT_US 250000u
 
-// SPI link debug counters (printed once per second)
+// spi counters for the stat print
 static uint32_t spi_valid_packets = 0;
 static uint32_t spi_bad_packets = 0;
-static uint8_t spi_raw_hist[10];      // last 10 raw bytes received (debug)
+static uint8_t spi_raw_hist[10];      // last raw bytes, for debug
 static uint32_t spi_raw_idx = 0;
 
-// "t=12.345" style timestamps (seconds since boot) for the TIDR logs
+// time since boot as t=sec.ms for the logs
 static void fmt_t(char *buf, uint64_t us) {
     uint64_t ms = us / 1000u;
     sprintf(buf, "%lu.%03lu", (unsigned long)(ms / 1000u), (unsigned long)(ms % 1000u));
@@ -39,35 +39,32 @@ static void fmt_t(char *buf, uint64_t us) {
 // Flag set by the 50 Hz hardware timer interrupt
 static volatile bool tick_50hz = false;
 
-// ---------------- Heartbeat LED (TIDR 9-2) ----------------
-#define HEARTBEAT_PIN 22          // UD1 via R11
-#define HEARTBEAT_TOGGLE_TICKS 25 // 50 Hz loop / 25 = 2 toggles/s = 1 Hz blink
+// heartbeat led
+#define HEARTBEAT_PIN 22          // UD1
 
-// ---------------- Battery voltage (VBAT_SENSE) ----------------
-// VBAT_P -> R17 100k -> GPIO40 (ADC0 on RP2350B) -> R18 22k -> GND
+// battery voltage, divider R17 100k / R18 22k into gpio40 (adc0)
 #define VBAT_ADC_PIN     40
 #define VBAT_ADC_INPUT   0
 #define VBAT_DIVIDER     ((100.0f + 22.0f) / 22.0f)
-#define VBAT_D2_DROP_V   0.30f    // VBAT_P is measured after diode D2
+#define VBAT_D2_DROP_V   0.30f    // measured after D2
 #define ADC_VREF_V       3.3f
-#define VBAT_LOW_V       10.5f    // 3S LiPo: 3.5 V/cell
+#define VBAT_LOW_V       10.5f
+#define VBAT_CAL_GAIN    0.943f   // calibrated vs dmm (11.6v)
 
 static void battery_adc_init(void) {
-    // Running on ROSC (no crystal): give the ADC a clock before adc_init().
-    // clk_adc from ROSC (~45.5 MHz, under the 48 MHz max). Accuracy comes
-    // from the 3.3 V reference, not from the clock.
+    // adc needs a clock since we skip the normal clock init
     clock_configure_undivided(clk_adc, 0, CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_ROSC_CLKSRC_PH, 45530000);
     adc_init();
     adc_gpio_init(VBAT_ADC_PIN);
     adc_select_input(VBAT_ADC_INPUT);
 }
 
-// Average 16 samples; returns battery volts at the input connector.
+// avg of 16 samples
 static float battery_read_volts(void) {
     uint32_t sum = 0;
     for (int i = 0; i < 16; i++) sum += adc_read();
     float v_pin = ((float)sum / 16.0f) * ADC_VREF_V / 4096.0f;
-    return v_pin * VBAT_DIVIDER + VBAT_D2_DROP_V;
+    return v_pin * VBAT_DIVIDER * VBAT_CAL_GAIN + VBAT_D2_DROP_V;
 }
 
 // Query the motor type from the Hiwonder motor board on i2c1 (addr 0x34, reg 0x14)
@@ -94,11 +91,8 @@ static bool timer_50hz_callback(struct repeating_timer *t) {
 }
 
 int main(void) {
-    // --- Temporary (Proton board 1): Y1 crystal not working, run on ROSC ---
-    // Needs in platformio.ini build_flags:
-    //   -DPICO_RUNTIME_SKIP_INIT_CLOCKS=1 -DPICO_RUNTIME_SKIP_INIT_POST_CLOCK_RESETS=1
-    // Boot ROM leaves clk_sys = ROSC (~45.5 MHz), clk_ref = ROSC/4 (~11.4 MHz).
-    // Remove this block (and the build_flags) once Y1 is fixed.
+    // temp fix: crystal on board 1 doesnt work so we run on rosc
+    // (needs the SKIP_INIT build_flags in platformio.ini, remove both once Y1 is fixed)
     clock_set_reported_hz(clk_ref, 11380000);
     clock_set_reported_hz(clk_sys, 45530000);
     clock_configure_undivided(clk_peri, 0, CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS, 45530000);
@@ -120,13 +114,13 @@ int main(void) {
     // Initialize actuators (PWM servo and motor I2C driver) to safe neutral/halt state
     actuator_hal_init();
 
-    // Heartbeat LED + battery ADC
+    // heartbeat led + battery adc
     gpio_init(HEARTBEAT_PIN);
     gpio_set_dir(HEARTBEAT_PIN, GPIO_OUT);
     gpio_put(HEARTBEAT_PIN, 1);
     battery_adc_init();
     {
-        int mv = (int)(battery_read_volts() * 1000.0f);   // integer print (nano printf may lack %f)
+        int mv = (int)(battery_read_volts() * 1000.0f);
         printf("[Main]: Battery at boot: %d.%02d V\n", mv / 1000, (mv % 1000) / 10);
     }
 
@@ -194,7 +188,7 @@ int main(void) {
                 if (spi_command_decode(frame, &cmd)) {
                     ++spi_valid_packets;
                     if (cmd.emergency_brake && !latest_cmd.emergency_brake) {
-                        // TIDR 7-3: act right away, do not wait for the next 50 Hz tick
+                        // e-stop, stop right away
                         actuator_hal_set_throttle_effort(0);
                         actuator_hal_set_steering_pulse_us(PULSE_NEUTRAL_US);
                         char tb[20];
@@ -249,17 +243,17 @@ int main(void) {
         if (tick_50hz) {
             tick_50hz = false;
 
-            // Heartbeat: time-based so the blink stays 1 Hz even if a ToF read slows the loop
+            // heartbeat, 1 hz
             static uint64_t hb_next_us = 0;
             if (time_us_64() >= hb_next_us) {
-                hb_next_us = time_us_64() + 500000u;   // toggle every 0.5 s -> 1 Hz blink
+                hb_next_us = time_us_64() + 500000u;
                 gpio_xor_mask(1u << HEARTBEAT_PIN);
             }
 
-            // Safety: ToF obstacle / 1 s hold / ToF fault (prints its own [OBST] / [TOF] events)
+            // tof safety check
             bool system_safe = !safety_check();
 
-            // Apply the command (TIDR 1-2: motors over I2C, TIDR 1-3: steering PWM)
+            // send command to motors and servo
             static int applied_effort = 0;
             static int applied_steer_us = PULSE_NEUTRAL_US;
             static bool motor_i2c_ok = true;
@@ -283,6 +277,38 @@ int main(void) {
                     state = "STOP_E_BRAKE";
                 }
             }
+            // if motor i2c keeps failing try to recover the bus
+            // (hiwonder keeps the last command so the car wont stop on its own)
+            static uint32_t motor_fail_ticks = 0;
+            static bool motor_link_lost = false;
+            static uint64_t motor_last_recover_us = 0;
+            static uint32_t motor_recover_tries = 0;
+            if (!motor_i2c_ok) {
+                uint64_t tnow = time_us_64();
+                if (++motor_fail_ticks >= 5 && !motor_link_lost) {
+                    motor_link_lost = true;
+                    motor_recover_tries = 0;
+                    char tl[20];
+                    fmt_t(tl, tnow);
+                    printf("[MOTOR] t=%s LINK LOST: I2C writes failing -> recovering bus\n", tl);
+                }
+                if (motor_link_lost && tnow - motor_last_recover_us >= 200000u) {
+                    motor_last_recover_us = tnow;
+                    motor_recover_tries++;
+                    actuator_hal_i2c_recover();
+                    actuator_hal_set_throttle_effort(0);
+                }
+            } else {
+                if (motor_link_lost) {
+                    char tl[20];
+                    fmt_t(tl, time_us_64());
+                    printf("[MOTOR] t=%s link recovered after %lu bus recoveries\n", tl,
+                           (unsigned long)motor_recover_tries);
+                }
+                motor_fail_ticks = 0;
+                motor_link_lost = false;
+            }
+
             static const char *prev_state = "";
             if (strcmp(state, prev_state) != 0) {
                 char ts[20];
@@ -294,24 +320,23 @@ int main(void) {
             // Read board-processed encoder telemetry updates
             sensors_update(&wheel_feedback);
 
-            // ---- 1 Hz [STAT] line: evidence for the TIDRs ----
+            // status print every 1s
             static uint64_t stat_last_us = 0;
             uint64_t stat_now = time_us_64();
             if (stat_now - stat_last_us >= 1000000u) {
                 static uint32_t prev_valid = 0;
                 uint32_t elapsed_ms = (uint32_t)((stat_now - stat_last_us) / 1000u);
                 stat_last_us = stat_now;
-                // valid commands per second over the last interval (TIDR 1-1 / 2-1)
                 uint32_t cmd_rate = elapsed_ms ? (uint32_t)(((uint64_t)(spi_valid_packets - prev_valid) * 1000u) / elapsed_ms) : 0;
                 prev_valid = spi_valid_packets;
 
                 uint8_t motor_type = 0xFF;
-                bool motor_reply = (query_motor_type(&motor_type) == 0); // TIDR 1-2
+                bool motor_reply = (query_motor_type(&motor_type) == 0);
 
                 int tof_mm; uint32_t tof_rate; bool tof_fault; bool obst;
-                safety_get_status(&tof_mm, &tof_rate, &tof_fault, &obst);   // TIDR 3-1 / 3-2
+                safety_get_status(&tof_mm, &tof_rate, &tof_fault, &obst);
 
-                float vbat = battery_read_volts();                           // TIDR 10-3
+                float vbat = battery_read_volts();
                 int vbat_mv = (int)(vbat * 1000.0f);
 
                 char ts[20];
