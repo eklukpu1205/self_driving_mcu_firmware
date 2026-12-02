@@ -18,7 +18,7 @@ static const EncoderWheelConfig wheels[2] = {
     {ENCODER_RIGHT_CHANNEL, ENCODER_RIGHT_FORWARD_SIGN,
      ENCODER_RIGHT_COUNTS_PER_WHEEL_REV, ENCODER_RIGHT_CIRCUMFERENCE_M}
 };
-
+//TIDR 3-1
 #define TOF_ADDRESS 0x29
 #define TOF_I2C_BUS i2c0   // J3
 #define TOF_SDA_PIN 4
@@ -157,7 +157,7 @@ static void tof_id_test(int n);
 
 //     return true;
 // }
-
+// TIDR 3-1
 static bool tof_init(void) {
     // xshut high so the tof is on
     gpio_init(TOF_XSHUT_PIN);
@@ -165,7 +165,7 @@ static bool tof_init(void) {
     gpio_put(TOF_XSHUT_PIN, 1);
     sleep_ms(10);
 
-    i2c_init(TOF_I2C_BUS, 100000);
+    i2c_init(TOF_I2C_BUS, 100000); // i2c at 100kHz (we make it slow so its more tolerant to noise)
 
     gpio_set_function(TOF_SDA_PIN, GPIO_FUNC_I2C);
     gpio_set_function(TOF_SCL_PIN, GPIO_FUNC_I2C);
@@ -174,7 +174,7 @@ static bool tof_init(void) {
 
     sleep_ms(50);
 
-    // Driver performs sensor configuration and reference calibration.
+    // Does sensor configuration and calibration.
     return tofInit(0, TOF_ADDRESS, 1) != 0;
 }
 
@@ -187,18 +187,18 @@ void sensors_init(void) {
                       ENCODER_I2C_BAUDRATE, ENCODER_TRANSFER_TIMEOUT_US);
     tof_ready = tof_init();
     printf("ToF initialization: %s\n", tof_ready ? "OK" : "FAILED");
-    tof_id_test(100);
+    tof_id_test(100); // test the toF ID TIDR 10-4
 }
 
-// read tof id (0xC0 should be 0xEE) n times, for 10-4
+// read tof id (0xC0 should be 0xEE) n times, for TIDR 10-4
 static void tof_id_test(int n) {
     int ok = 0;
     for (int i = 0; i < n; i++) {
-        uint8_t reg = 0xC0, id = 0;
+        uint8_t reg = 0xC0, id = 0; //register 0xC0 holds the id (5000 is the timeout)
         if (i2c_write_timeout_us(TOF_I2C_BUS, TOF_ADDRESS, &reg, 1, true, 5000) == 1 &&
             i2c_read_timeout_us(TOF_I2C_BUS, TOF_ADDRESS, &id, 1, false, 5000) == 1 &&
-            id == 0xEE) {
-            ok++;
+            id == 0xEE) { // read the 0xC0 register 100 times, it returns the ID
+            ok++; // proves i2c link works
         }
         sleep_ms(2);
     }
@@ -213,11 +213,11 @@ int sensors_tof_read_mm(void) {
     return tofReadDistance();
 }
 
-bool sensors_tof_reinit(void) {
+bool sensors_tof_reinit(void) { // xshut for 20ms rutns sensor off
     // reset tof with xshut, free the bus and init again
     gpio_put(TOF_XSHUT_PIN, 0);
     sleep_ms(20);
-    i2c_bus_recover(TOF_I2C_BUS, TOF_SDA_PIN, TOF_SCL_PIN, 100000);
+    i2c_bus_recover(TOF_I2C_BUS, TOF_SDA_PIN, TOF_SCL_PIN, 100000); //frees the bus if something was stuck holding SDA
     tof_ready = tof_init();
     printf("[TOF] re-init after XSHUT reset + bus recovery: %s\n", tof_ready ? "OK" : "FAILED");
     return tof_ready;

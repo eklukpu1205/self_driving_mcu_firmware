@@ -46,6 +46,7 @@ static int tof_checked_read(i2c_inst_t *bus, uint8_t addr,
 }
 
 // Bound all existing driver transfers and remember failed transactions.
+// the original library uses _blocking calls which can hang forever if the bus dies. These macros swap every call for a version with a 3 ms timeout, and if any transfer fails they set to tof_io_failed = true
 #define i2c_write_blocking tof_checked_write
 #define i2c_read_blocking tof_checked_read
 
@@ -780,7 +781,7 @@ uint16_t readRangeContinuousMillimeters(void)
 int iTimeout = 0;
 uint16_t range;
 
-  while ((readReg(RESULT_INTERRUPT_STATUS) & 0x07) == 0)
+  while ((readReg(RESULT_INTERRUPT_STATUS) & 0x07) == 0) //keep only bits 0,1,2 and while they are 0 we are still measuring
   {
     if (tof_io_failed || time_us_64() >= ranging_deadline_us) return UINT16_MAX;
     iTimeout++;
@@ -794,40 +795,47 @@ uint16_t range;
 
   // assumptions: Linearity Corrective Gain is 1000 (default);
   // fractional ranging is not enabled
-  range = readReg16(RESULT_RANGE_STATUS + 10);
+  range = readReg16(RESULT_RANGE_STATUS + 10); // this is the actual distance, readReg16 (reads 2 bytes and combines them)
   uint8_t raw_status = readReg(RESULT_RANGE_STATUS);
   // printf("ToF raw: %u mm | range-status register: 0x%02X\n",
   //        (unsigned int)range, (unsigned int)raw_status);
 
-  writeReg(SYSTEM_INTERRUPT_CLEAR, 0x01);
+  writeReg(SYSTEM_INTERRUPT_CLEAR, 0x01); //clear the ready flag
 
   if (tof_io_failed || ((raw_status & 0x78u) >> 3) != 11u) return UINT16_MAX;
   return range;
 }
+
+// registers
+//Name	Address	What it holds
+//RESULT_INTERRUPT_STATUS	0x13	Bits 0–2 ≠ 0 → "measurement ready"
+//RESULT_RANGE_STATUS	0x14	Bits 3–6 = the quality of the measurement (11 = valid)
+//RESULT_RANGE_STATUS + 10	0x1E–0x1F	The distance in mm (2 bytes)
+//SYSTEM_INTERRUPT_CLEAR	0x0B	
 //
 // Read the current distance in mm
-//
+// TIDR 3-1
 int tofReadDistance(void)
 {
-int iTimeout;
-  tof_io_failed = false;
-  ranging_deadline_us = time_us_64() + 100000u;
+int iTimeout; //counter for how many times we have waited
+  tof_io_failed = false; //error flag
+  ranging_deadline_us = time_us_64() + 100000u; //deadline for measurement, if it isnt done in 100ms it gives up
 
-  writeReg(0x80, 0x01);
+  writeReg(0x80, 0x01); // allows access to the sensors registers
   writeReg(0xFF, 0x01);
   writeReg(0x00, 0x00);
-  writeReg(0x91, stop_variable);
+  writeReg(0x91, stop_variable); // this is used for calibration
   writeReg(0x00, 0x01);
   writeReg(0xFF, 0x00);
   writeReg(0x80, 0x00);
 
-  writeReg(SYSRANGE_START, 0x01);
+  writeReg(SYSRANGE_START, 0x01); // Start measuring (I2C write)
 
-  // "Wait until start bit has been cleared"
+  // "Wait until start bit has been cleared
   iTimeout = 0;
-  while (readReg(SYSRANGE_START) & 0x01)
+  while (readReg(SYSRANGE_START) & 0x01) //while its measuring (bit 0 is = 1)
   {
-    if (tof_io_failed || time_us_64() >= ranging_deadline_us) return -1;
+    if (tof_io_failed || time_us_64() >= ranging_deadline_us) return -1; //either deadline has passed or i2c read failed
     iTimeout++;
     usleep(5000);
     if (iTimeout > 50)
